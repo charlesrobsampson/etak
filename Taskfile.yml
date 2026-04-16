@@ -1,0 +1,131 @@
+# Taskfile for the etak repository.
+# Run `task --list` to see all available tasks.
+# Install Task: https://taskfile.dev/installation/
+version: '3'
+
+vars:
+  WORDS_FILE: etak-words/words.txt  # etak-words submodule (git submodule update --init)
+  C_DIR: c                      # etak-c submodule (git submodule update --init)
+  SO_DIR: c/so                  # So-compatible Go module (source of truth for C)
+
+tasks:
+
+  # ── Setup ─────────────────────────────────────────────────────────────────
+
+  setup:
+    desc: "Initialise git submodules after cloning (run once)"
+    cmds:
+      - "git submodule update --init --recursive"
+      - echo "Submodules ready."
+
+  # ── Generate ──────────────────────────────────────────────────────────────
+
+  generate:
+    desc: "Regenerate all derived files from source"
+    deps: [generate:words-go, generate:words-h, generate:c-header]
+    cmds:
+      - echo "All files regenerated."
+
+  generate:words-go:
+    desc: "Write words.go from etak-words submodule"
+    sources:
+      - "{{.WORDS_FILE}}"
+    generates:
+      - words.go
+      - c/so/words.go
+    cmds:
+      - "go run ./cmd/gen-words/main.go {{.WORDS_FILE}} > words.go"
+      - "go fmt words.go"
+      - "go run ./cmd/gen-words/main.go --unexported {{.WORDS_FILE}} > c/so/words.go"
+      - echo "words.go and c/so/words.go updated."
+
+  generate:words-h:
+    desc: "Write c/etak_words.h from etak-words submodule"
+    sources:
+      - "{{.WORDS_FILE}}"
+    generates:
+      - "{{.C_DIR}}/etak_words.h"
+    cmds:
+      - "go run ./cmd/gen-words-h/main.go {{.WORDS_FILE}} > {{.C_DIR}}/etak_words.h"
+      - echo "etak_words.h updated."
+
+  generate:c-header:
+    desc: "Translate So module to C via Solod, write c/etak.h"
+    sources:
+      - "{{.SO_DIR}}/*.go"
+    generates:
+      - "{{.C_DIR}}/etak.h"
+    cmds:
+      - "so translate ./{{.SO_DIR}} --out {{.C_DIR}}/"
+      - echo "etak.h updated from So translation."
+
+  # ── Test ──────────────────────────────────────────────────────────────────
+
+  test:
+    desc: "Run all tests (Go package + So module + C)"
+    deps: [test:go, test:so, test:c]
+
+  test:go:
+    desc: "Run main Go package tests"
+    cmds:
+      - "go test ./... -count=1 -timeout 120s"
+
+  test:so:
+    desc: "Run So module tests (validates parity with main package)"
+    dir: "{{.SO_DIR}}"
+    cmds:
+      - "go test ./... -count=1 -timeout 60s"
+
+  test:c:
+    desc: "Compile and run C tests"
+    dir: "{{.C_DIR}}"
+    cmds:
+      - "gcc -O2 -std=c99 -Wall -Wextra -Werror -o /tmp/test_etak test_etak.c -lm"
+      - /tmp/test_etak
+
+  # ── Publish ───────────────────────────────────────────────────────────────
+
+  publish:c:
+    desc: "Commit generated C files and push to etak-c repo"
+    dir: "{{.C_DIR}}"
+    vars:
+      GIT_SHA:
+        sh: git -C .. rev-parse --short HEAD
+    cmds:
+      - "git add etak.h etak_words.h"
+      - 'git diff --cached --quiet || git commit -m "chore: regenerate from etak@{{.GIT_SHA}}"'
+      - "git push origin main"
+      - echo "etak-c pushed."
+
+  # ── Release ───────────────────────────────────────────────────────────────
+
+  release:
+    desc: "Full release: generate → test → publish C → update submodule pointer"
+    cmds:
+      - task: generate
+      - task: test
+      - task: publish:c
+      - "git add {{.C_DIR}}/"
+      - 'git diff --cached --quiet || git commit -m "chore: update etak-c submodule"'
+      - echo ""
+      - echo "Ready to tag. Run:"
+      - echo "  git tag v{{.VERSION}} && git push origin v{{.VERSION}}"
+
+  # ── Utilities ─────────────────────────────────────────────────────────────
+
+  bench:
+    desc: "Run benchmarks for the main Go package"
+    cmds:
+      - "go test -bench=. -benchmem -benchtime=2s ./..."
+
+  vet:
+    desc: "Run go vet on all modules"
+    cmds:
+      - "go vet ./..."
+      - cd {{.SO_DIR}} && go vet ./...
+
+  clean:
+    desc: "Remove build artifacts"
+    cmds:
+      - "rm -f /tmp/test_etak"
+      - echo "Cleaned."
