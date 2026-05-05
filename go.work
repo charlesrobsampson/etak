@@ -1,0 +1,6 @@
+go 1.24.4
+
+use (
+	.
+	/Users/csampson/go/src/github.com/charlesrobsampson/etak/c/so
+)

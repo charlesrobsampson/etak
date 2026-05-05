@@ -1,12 +1,16 @@
 # Taskfile for the etak repository.
 # Run `task --list` to see all available tasks.
 # Install Task: https://taskfile.dev/installation/
+
 version: '3'
 
 vars:
   WORDS_FILE: etak-words/words.txt  # etak-words submodule (git submodule update --init)
-  C_DIR: c                      # etak-c submodule (git submodule update --init)
-  SO_DIR: c/so                  # So-compatible Go module (source of truth for C)
+  C_DIR:      c                      # C library directory
+  SO_DIR:     c/so                   # So-compatible Go module (source of truth for C)
+  C_OUT:      c/out                  # solod-generated C output (gitignored, never edited)
+  WASM_DIR:   wasm                   # TinyGo WASM output directory
+  WASM_OUT:   wasm/etak.wasm         # compiled WASM artifact
 
 tasks:
 
@@ -18,11 +22,22 @@ tasks:
       - "git submodule update --init --recursive"
       - echo "Submodules ready."
 
+  setup:wasm:
+    desc: "Check that TinyGo is installed and print its version"
+    cmds:
+      - |
+        if ! command -v tinygo &>/dev/null; then
+          echo "TinyGo not found. Install from https://tinygo.org/getting-started/install/"
+          exit 1
+        fi
+        tinygo version
+        echo "TinyGo ready."
+
   # ── Generate ──────────────────────────────────────────────────────────────
 
   generate:
     desc: "Regenerate all derived files from source"
-    deps: [generate:words-go, generate:words-h, generate:c-header]
+    deps: [generate:words-go, generate:words-h, generate:c-header, generate:wasm, generate:bindings]
     cmds:
       - echo "All files regenerated."
 
@@ -50,19 +65,69 @@ tasks:
       - echo "etak_words.h updated."
 
   generate:c-header:
-    desc: "Translate So module to C via Solod, write c/etak.h"
+    desc: "Translate So module to C via Solod; output goes to c/out/ (not c/so/) to keep go test clean"
     sources:
       - "{{.SO_DIR}}/*.go"
     generates:
-      - "{{.C_DIR}}/etak.h"
+      - "{{.C_OUT}}/etak.h"
+      - "{{.C_OUT}}/etak.c"
     cmds:
-      - "so translate ./{{.SO_DIR}} --out {{.C_DIR}}/"
-      - echo "etak.h updated from So translation."
+      # Remove any .c files that an old `so translate` run may have left inside
+      # c/so/ (before we introduced c/out/). `so translate` invokes `go build`
+      # on the package before translating, so a stale .c in the source tree
+      # causes "C source files not allowed without cgo" and aborts the run.
+      - "find {{.SO_DIR}} -maxdepth 1 -name '*.c' -delete"
+      # c/out/ is generated output — recreate it fresh so stale files from a
+      # previous So schema don't linger.
+      - "rm -rf {{.C_OUT}}"
+      - "mkdir -p {{.C_OUT}}"
+      - "so translate ./{{.SO_DIR}} --out {{.C_OUT}}/"
+      - echo "C output written to {{.C_OUT}}/"
+
+  generate:wasm:
+    desc: "Compile WASM binary from etak package via TinyGo"
+    sources:
+      - "*.go"
+      - "{{.WASM_DIR}}/main.go"
+      - "{{.WORDS_FILE}}"
+    generates:
+      - "{{.WASM_OUT}}"
+    cmds:
+      - mkdir -p {{.WASM_DIR}}
+      - >
+        tinygo build
+        -target wasm
+        -opt=z
+        -gc=leaking
+        -no-debug
+        -o {{.WASM_OUT}}
+        ./{{.WASM_DIR}}/
+      - |
+        SIZE=$(du -h {{.WASM_OUT}} | cut -f1)
+        echo "etak.wasm built — ${SIZE}"
+
+  generate:bindings:
+    desc: "Generate typed Dart and JS/TS wrappers from wasm/main.go via etak-bindgen"
+    sources:
+      - "{{.WASM_DIR}}/main.go"
+    generates:
+      - generated/etak.dart
+      - generated/etak.js
+      - generated/etak.d.ts
+    cmds:
+      - mkdir -p generated
+      - >
+        go run ./cmd/etak-bindgen/main.go
+        -src  {{.WASM_DIR}}/main.go
+        -dart generated/etak.dart
+        -js   generated/etak.js
+        -ts   generated/etak.d.ts
+      - echo "Bindings generated."
 
   # ── Test ──────────────────────────────────────────────────────────────────
 
   test:
-    desc: "Run all tests (Go package + So module + C)"
+    desc: "Run all Go tests (package + So module + C)"
     deps: [test:go, test:so, test:c]
 
   test:go:
@@ -72,44 +137,151 @@ tasks:
 
   test:so:
     desc: "Run So module tests (validates parity with main package)"
+    # generate:c-header removes any stale .c files from c/so/ before this
+    # runs, so `go test .` is safe. The dep ensures correct ordering whether
+    # running test:so directly or via test:all.
+    deps: [generate:c-header]
     dir: "{{.SO_DIR}}"
     cmds:
-      - "go test ./... -count=1 -timeout 60s"
+      - "go test -count=1 -timeout 60s ."
 
   test:c:
-    desc: "Compile and run C tests"
-    dir: "{{.C_DIR}}"
+    desc: "Compile and run C tests (portable — no absolute paths required)"
+    # test_etak.c uses plain `#include "etak_words.h"` and `#include "etak.h"`.
+    # The two -I flags tell gcc where to find each header:
+    #   -I{{.C_DIR}}     → finds etak_words.h  (lives in c/)
+    #   -I{{.C_OUT}}     → finds etak.h        (solod output in c/out/)
+    # This works on any machine regardless of $GOPATH or home directory.
     cmds:
-      - "gcc -O2 -std=c99 -Wall -Wextra -Werror -o /tmp/test_etak test_etak.c -lm"
+      - >
+        gcc -O2 -std=c99 -Wall -Wextra -Werror
+        -I{{.C_DIR}}
+        -I{{.C_OUT}}
+        -o /tmp/test_etak
+        {{.C_DIR}}/test_etak.c
+        -lm
       - /tmp/test_etak
+
+  test:wasm:
+    desc: "Run Node.js WASM integration tests against etak.wasm (requires Node >= 20)"
+    deps: [generate:wasm]
+    cmds:
+      - |
+        if ! command -v node &>/dev/null; then
+          echo "Node.js not found — skipping WASM integration tests."
+          exit 0
+        fi
+        NODE_VER=$(node -e "process.stdout.write(process.versions.node.split('.')[0])")
+        if [ "$NODE_VER" -lt 20 ]; then
+          echo "Node.js >= 20 required (found v$NODE_VER) — skipping."
+          exit 0
+        fi
+        TINYGO_ROOT=$(tinygo env TINYGOROOT)
+        cp "${TINYGO_ROOT}/targets/wasm_exec.js" {{.WASM_DIR}}/wasm_exec.js
+        node --test {{.WASM_DIR}}/integration_test.mjs
+
+  test:flutter:
+    desc: "Run Flutter WASM integration tests (requires flutter + assets in place)"
+    cmds:
+      - |
+        if ! command -v flutter &>/dev/null; then
+          echo "flutter not found — skipping Flutter integration tests."
+          exit 0
+        fi
+        flutter test test/etak_wasm_integration_test.dart --reporter expanded
+
+  test:all:
+    desc: "Run every test suite: Go + So + C + WASM + Flutter"
+    cmds:
+      - task: test
+      - task: test:wasm
+      - task: test:flutter
 
   # ── Publish ───────────────────────────────────────────────────────────────
 
   publish:c:
     desc: "Commit generated C files and push to etak-c repo"
-    dir: "{{.C_DIR}}"
+    # Stages both etak_words.h (in c/) and the solod output (in c/out/).
+    # The etak-c consumer repo receives the complete set of headers needed
+    # to build on an embedded target.
     vars:
       GIT_SHA:
-        sh: git -C .. rev-parse --short HEAD
+        sh: git rev-parse --short HEAD
     cmds:
-      - "git add etak.h etak_words.h"
-      - 'git diff --cached --quiet || git commit -m "chore: regenerate from etak@{{.GIT_SHA}}"'
-      - "git push origin main"
+      - "git -C {{.C_DIR}} add etak_words.h out/"
+      - 'git -C {{.C_DIR}} diff --cached --quiet || git -C {{.C_DIR}} commit -m "chore: regenerate from etak@{{.GIT_SHA}}"'
+      - "git -C {{.C_DIR}} push origin main"
       - echo "etak-c pushed."
+
+  publish:wasm:
+    desc: "Publish the WASM artifact and wasm_exec.js shim as a GitHub release asset"
+    vars:
+      VERSION:
+        sh: git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0-dev"
+      TINYGO_ROOT:
+        sh: tinygo env TINYGOROOT
+    cmds:
+      - mkdir -p dist
+      - cp {{.WASM_OUT}} dist/etak.wasm
+      - cp "{{.TINYGO_ROOT}}/targets/wasm_exec.js" dist/wasm_exec.js
+      - |
+        echo "Artifact sizes:"
+        du -h dist/etak.wasm dist/wasm_exec.js
+      - |
+        if command -v wasm-opt &>/dev/null; then
+          wasm-opt -Oz -o dist/etak.wasm dist/etak.wasm
+          echo "wasm-opt -Oz applied: $(du -h dist/etak.wasm | cut -f1)"
+        else
+          echo "(wasm-opt not found — shipping unoptimised. brew install binaryen)"
+        fi
+      - |
+        if command -v gh &>/dev/null; then
+          gh release upload {{.VERSION}} dist/etak.wasm dist/wasm_exec.js --clobber \
+            && echo "Uploaded to GitHub release {{.VERSION}}."
+        else
+          echo "gh CLI not found — artifacts are in dist/. Upload manually or install gh."
+        fi
+
+  publish:bindings:
+    desc: "Copy generated bindings to consumer repos (Flutter app and web app)"
+    vars:
+      FLUTTER_LIB: ../etak-flutter/lib/etak/
+      WEB_SRC:     ../etak-web/src/etak/
+    cmds:
+      - |
+        if [ -d "{{.FLUTTER_LIB}}" ]; then
+          cp generated/etak.dart {{.FLUTTER_LIB}}etak.dart
+          echo "Copied etak.dart → {{.FLUTTER_LIB}}"
+        else
+          echo "Flutter app not found at {{.FLUTTER_LIB}} — skipping."
+        fi
+      - |
+        if [ -d "{{.WEB_SRC}}" ]; then
+          cp generated/etak.js    {{.WEB_SRC}}etak.js
+          cp generated/etak.d.ts  {{.WEB_SRC}}etak.d.ts
+          echo "Copied etak.js + etak.d.ts → {{.WEB_SRC}}"
+        else
+          echo "Web app not found at {{.WEB_SRC}} — skipping."
+        fi
 
   # ── Release ───────────────────────────────────────────────────────────────
 
   release:
-    desc: "Full release: generate → test → publish C → update submodule pointer"
+    desc: "Full release: generate → test:all → publish C + WASM + bindings"
+    vars:
+      VERSION:
+        sh: git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0-dev"
     cmds:
       - task: generate
-      - task: test
+      - task: test:all
       - task: publish:c
-      - "git add {{.C_DIR}}/"
-      - 'git diff --cached --quiet || git commit -m "chore: update etak-c submodule"'
+      - task: publish:wasm
+      - task: publish:bindings
+      - "git add {{.WASM_DIR}}/ generated/"
+      - 'git diff --cached --quiet || git commit -m "chore: update generated artifacts"'
       - echo ""
       - echo "Ready to tag. Run:"
-      - echo "  git tag v{{.VERSION}} && git push origin v{{.VERSION}}"
+      - echo "  git tag {{.VERSION}} && git push origin {{.VERSION}}"
 
   # ── Utilities ─────────────────────────────────────────────────────────────
 
@@ -122,10 +294,30 @@ tasks:
     desc: "Run go vet on all modules"
     cmds:
       - "go vet ./..."
-      - cd {{.SO_DIR}} && go vet ./...
+      - "go vet github.com/charlesrobsampson/etak-so"
+
+  wasm:size:
+    desc: "Report WASM binary size with and without wasm-opt (if available)"
+    deps: [generate:wasm]
+    cmds:
+      - |
+        echo "Current size:"
+        du -h {{.WASM_OUT}}
+        if command -v wasm-opt &>/dev/null; then
+          wasm-opt -O3 -o /tmp/etak_opt_O3.wasm {{.WASM_OUT}}
+          wasm-opt -Oz -o /tmp/etak_opt_Oz.wasm {{.WASM_OUT}}
+          echo "After wasm-opt -O3:"
+          du -h /tmp/etak_opt_O3.wasm
+          echo "After wasm-opt -Oz:"
+          du -h /tmp/etak_opt_Oz.wasm
+        else
+          echo "(Install binaryen's wasm-opt for further size reduction: brew install binaryen)"
+        fi
 
   clean:
-    desc: "Remove build artifacts"
+    desc: "Remove all build artifacts (c/out/, wasm binary, generated bindings, dist/)"
     cmds:
-      - "rm -f /tmp/test_etak"
+      - "rm -f /tmp/test_etak /tmp/etak_opt_O3.wasm /tmp/etak_opt_Oz.wasm"
+      - "rm -f {{.WASM_OUT}} {{.WASM_DIR}}/wasm_exec.js"
+      - "rm -rf {{.C_OUT}}/ dist/ generated/"
       - echo "Cleaned."

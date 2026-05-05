@@ -7,8 +7,8 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-#include "/home/claude/etak/c/etak_words.h"
-#include "/home/claude/etak/c/etak.h"
+#include "etak_words.h"
+#include "etak.h"
 
 static void test_encode_decode(double lat, double lon, const char *label) {
     char addr[ETAK_ADDR_LEN];
